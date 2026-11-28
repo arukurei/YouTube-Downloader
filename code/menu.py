@@ -1,3 +1,7 @@
+import os
+import signal
+from contextlib import contextmanager
+
 from textual.app import App, ComposeResult
 from textual.screen import Screen
 from textual.widgets import Static
@@ -13,18 +17,21 @@ class MenuItem(Static):
         self.label_text = label
 
     def render(self) -> str:
-        if self.active: return f"▶  {self.label_text}  ◀"
+        if self.active:
+            return f"▶  {self.label_text}  ◀"
         return f"   {self.label_text}   "
 
     def watch_active(self, active: bool) -> None:
-        if active: self.add_class("active")
-        else:   self.remove_class("active")
+        if active:
+            self.add_class("active")
+        else:
+            self.remove_class("active")
 
 
 class MainMenuScreen(Screen):
     def __init__(self, logo: str, options: list, version: str, on_select):
         super().__init__()
-        self.logo_text = logo
+        self.logo_text = logo.strip("\n")
         self.options = options
         self.version_text = version
         self.on_select_callback = on_select
@@ -34,11 +41,31 @@ class MainMenuScreen(Screen):
         with Vertical(id="app-container"):
             yield Static(self.logo_text, id="logo")
             with Vertical(id="menu-container"):
-                for idx, opt in enumerate(self.options): yield MenuItem(opt["label"], id=f"item_{idx}")
+                for idx, opt in enumerate(self.options):
+                    yield MenuItem(opt["label"], id=f"item_{idx}")
         yield Static(self.version_text, id="version-label")
 
     def on_mount(self) -> None:
         self.update_selection()
+        self.call_after_refresh(self._scroll_to_active)
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(self._scroll_to_active)
+
+    def _scroll_to_active(self) -> None:
+        if not self.options:
+            return
+        try:
+            item = self.query_one(f"#item_{self.active_index}", MenuItem)
+            if item.region.height > 0 and self.size.height > 0:
+                screen_center = self.region.y + (self.size.height // 2)
+                item_center = item.region.y + (item.region.height // 2)
+                target_y = max(0, self.scroll_offset.y + (item_center - screen_center))
+                self.scroll_to(y=target_y, animate=False)
+            else:
+                item.scroll_visible(animate=False)
+        except Exception:
+            pass
 
     def update_selection(self) -> None:
         for i in range(len(self.options)):
@@ -47,16 +74,11 @@ class MainMenuScreen(Screen):
                 item.active = (i == self.active_index)
             except Exception:
                 pass
-
-        try:
-            widget_y = 27 + (self.active_index * 4) + 1
-            height = self.size.height
-            target_scroll_y = max(0, widget_y - (height // 2))
-            self.scroll_to(y=target_scroll_y, animate=False)
-        except Exception:
-            pass
+        self._scroll_to_active()
 
     def on_key(self, event) -> None:
+        if not self.options:
+            return
         if event.key == "up":
             if self.active_index > 0:
                 self.active_index -= 1
@@ -69,28 +91,27 @@ class MainMenuScreen(Screen):
             self.select_option()
 
     def on_click(self, event) -> None:
-        if isinstance(event.widget, MenuItem):
-            idx = int(event.widget.id.split("_")[1])
-            self.active_index = idx
+        if isinstance(event.widget, MenuItem) and event.widget.id and event.widget.id.startswith("item_"):
+            self.active_index = int(event.widget.id.split("_")[1])
             self.update_selection()
             self.select_option()
 
     def select_option(self) -> None:
-        selected_option = self.options[self.active_index]
-        self.on_select_callback(selected_option)
+        if 0 <= self.active_index < len(self.options):
+            self.on_select_callback(self.options[self.active_index])
 
 
 class UniversalApp(App):
+    BINDINGS = [("ctrl+q", "quit", "Quit")]
+
     def __init__(self, logo: str, options: list, version: str, theme: dict, on_select):
         super().__init__()
         self.logo_text = logo
         self.options = options
         self.version_text = version
-
         self.custom_theme = theme
         self.on_select_callback = on_select
 
-        # Динамическая генерация CSS на основе словаря темы
         self.CSS = f"""
         * {{
             scrollbar-size: 0 0 !important;
@@ -130,12 +151,7 @@ class UniversalApp(App):
             width: 32;
             content-align: center middle;
         }}
-        MenuItem.active {{
-            color: {theme['active']};
-            background: {theme['background']};
-            border: round {theme['active']};
-        }}
-        MenuItem:hover {{
+        MenuItem.active, MenuItem:hover {{
             color: {theme['active']};
             background: {theme['background']};
             border: round {theme['active']};
@@ -157,3 +173,16 @@ class UniversalApp(App):
             on_select=lambda option: self.on_select_callback(self, option)
         )
         self.push_screen(screen)
+
+    @contextmanager
+    def run_external(self):
+        old_handler = signal.getsignal(signal.SIGINT)
+        with self.suspend():
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                yield
+            except KeyboardInterrupt:
+                pass
+            finally:
+                signal.signal(signal.SIGINT, old_handler)
+                os.system("clear" if os.name == "posix" else "cls")

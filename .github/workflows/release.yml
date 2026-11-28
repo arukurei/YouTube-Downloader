@@ -1,17 +1,24 @@
 name: Build Releases
 
+# ============================ UNIVERSAL SETTINGS ============================
 env:
-  PYTHONUTF8: "1"
-  PYTHONIOENCODING: "utf-8"
+  # Avoid spaces in APP_NAME (use hyphens, e.g. My-App).
   APP_NAME: "YouTube-Downloader"
   ENTRY_POINT: "code/main.py"
   FOLLOW_IMPORT_PACKAGES: "rich textual"
+  INCLUDE_PACKAGE_DATA: ""
+  NUITKA_PLUGINS: ""
   HEAVY_FOLLOW_PACKAGES: ""
   HEAVY_EXCLUDE_SUBMODULES: ""
-  EXCLUDE_STDLIB: "unittest,pydoc,doctest,tkinter,test,yt_dlp"
-  ICON_PATH: "assets/icon.png"
+  EXCLUDE_STDLIB: "unittest,pydoc,doctest,tkinter,test"
+  EXTRA_EXCLUDES: "yt_dlp,portable_ffmpeg"
+  EXTRA_DATA_FILES: ""   # followed by a space: "code/file.md=file.md"
+  EXTRA_DATA_DIRS: ""    # followed by a space: "code/assets=assets"
+  ICON_PATH: "assets/YTD.png"
   APP_KIND: "tui"
-  NEEDS_FFMPEG: "yes"
+# ============================ PROJECT-SPECIFIC ============================
+  # Additional variables for a specific project (if needed)
+# ============================ END SETTINGS ===================================
 
 on:
   push:
@@ -29,25 +36,25 @@ jobs:
         with:
           python-version: "3.12"
 
+      # ---- PROJECT-SPECIFIC: uncomment if pip packages need Linux C-libs ----
+      # - name: Install Linux system deps
+      #   run: sudo apt-get update && sudo apt-get install -y portaudio19-dev
+      # ---- END PROJECT-SPECIFIC ----
+
       - name: Install deps
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -U nuitka ordered-set zstandard patchelf
-          if [ "${{ env.NEEDS_FFMPEG }}" = "yes" ]; then
-            pip install -U portable-ffmpeg
-          fi
 
-      - name: Prepare ffmpeg+ffprobe to embed
+      # ---- PROJECT-SPECIFIC: You can upload additional files here to the `bundle_assets/` directory. ----
+      - name: Prepare project-specific assets
         run: |
+          pip install -U portable-ffmpeg
           mkdir -p bundle_assets
-          if [ "${{ env.NEEDS_FFMPEG }}" = "yes" ]; then
-            python -c 'from portable_ffmpeg import get_ffmpeg; f, p = get_ffmpeg(); open(".ffmpeg_path.tmp","w").write(str(f)); open(".ffprobe_path.tmp","w").write(str(p))'
-            cp "$(cat .ffmpeg_path.tmp)" bundle_assets/ffmpeg
-            cp "$(cat .ffprobe_path.tmp)" bundle_assets/ffprobe
-            rm -f .ffmpeg_path.tmp .ffprobe_path.tmp
-            chmod +x bundle_assets/ffmpeg bundle_assets/ffprobe
-          fi
+          python -c 'import shutil, portable_ffmpeg; f, p = portable_ffmpeg.get_ffmpeg(); shutil.copy2(f, "bundle_assets/ffmpeg"); shutil.copy2(p, "bundle_assets/ffprobe")'
+          chmod +x bundle_assets/ffmpeg bundle_assets/ffprobe
+      # ---- END PROJECT-SPECIFIC ----
 
       - name: Compile with Nuitka
         run: |
@@ -63,12 +70,30 @@ jobs:
           for pkg in ${{ env.FOLLOW_IMPORT_PACKAGES }}; do
             INCLUDE_FLAGS+=(--include-package="$pkg")
           done
-          DATA_FLAGS=()
-          if [ -f bundle_assets/ffmpeg ]; then
-            DATA_FLAGS+=(--include-data-files="$(pwd)/bundle_assets/ffmpeg=ffmpeg")
+          DATA_PKG_FLAGS=()
+          for pkg in ${{ env.INCLUDE_PACKAGE_DATA }}; do
+            DATA_PKG_FLAGS+=(--include-package-data="$pkg")
+          done
+          PLUGIN_FLAGS=()
+          for plugin in ${{ env.NUITKA_PLUGINS }}; do
+            PLUGIN_FLAGS+=(--enable-plugin="$plugin")
+          done
+          NOFOLLOW_ALL="${{ env.EXCLUDE_STDLIB }}"
+          if [ -n "${{ env.EXTRA_EXCLUDES }}" ]; then
+            NOFOLLOW_ALL="${NOFOLLOW_ALL},${{ env.EXTRA_EXCLUDES }}"
           fi
-          if [ -f bundle_assets/ffprobe ]; then
-            DATA_FLAGS+=(--include-data-files="$(pwd)/bundle_assets/ffprobe=ffprobe")
+          DATA_FLAGS=()
+          for entry in ${{ env.EXTRA_DATA_FILES }}; do
+            DATA_FLAGS+=(--include-data-files="$entry")
+          done
+          for entry in ${{ env.EXTRA_DATA_DIRS }}; do
+            DATA_FLAGS+=(--include-data-dir="$entry")
+          done
+          if [ -d bundle_assets ]; then
+            while IFS= read -r -d '' file; do
+              rel="${file#bundle_assets/}"
+              DATA_FLAGS+=(--include-data-files="$file=$rel")
+            done < <(find bundle_assets -type f -print0)
           fi
 
           python -m nuitka "${{ env.ENTRY_POINT }}" \
@@ -78,8 +103,10 @@ jobs:
             "${FOLLOW_FLAGS[@]}" \
             "${EXCLUDE_FLAGS[@]}" \
             "${INCLUDE_FLAGS[@]}" \
+            "${DATA_PKG_FLAGS[@]}" \
+            "${PLUGIN_FLAGS[@]}" \
             "${DATA_FLAGS[@]}" \
-            --nofollow-import-to="${{ env.EXCLUDE_STDLIB }}" \
+            --nofollow-import-to="$NOFOLLOW_ALL" \
             --python-flag=no_asserts,no_docstrings \
             --lto=no \
             --disable-cache=ccache \
@@ -89,9 +116,15 @@ jobs:
       - name: Assemble AppDir
         run: |
           APPDIR="${{ env.APP_NAME }}.AppDir"
+          ENTRY_STEM="$(basename "${{ env.ENTRY_POINT }}")"
+          ENTRY_STEM="${ENTRY_STEM%.*}"
           mkdir -p "$APPDIR/usr/bin"
-          cp -r dist/main.dist/* "$APPDIR/usr/bin/"
-          cp "${{ env.ICON_PATH }}" "$APPDIR/icon.png"
+          cp -r "dist/${ENTRY_STEM}.dist"/* "$APPDIR/usr/bin/"
+          if [ -n "${{ env.ICON_PATH }}" ] && [ -f "${{ env.ICON_PATH }}" ]; then
+            cp "${{ env.ICON_PATH }}" "$APPDIR/icon.png"
+          else
+            echo "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" | base64 -d > "$APPDIR/icon.png"
+          fi
 
           cat > "$APPDIR/${{ env.APP_NAME }}.desktop" << EOF
           [Desktop Entry]
@@ -107,30 +140,32 @@ jobs:
             cat > "$APPDIR/AppRun" << 'EOF'
           #!/usr/bin/env bash
           HERE="$(dirname "$(readlink -f "${0}")")"
+          export PATH="$HERE/usr/bin:$PATH"
           BIN="$HERE/usr/bin/APPNAME_PLACEHOLDER"
           if [ -t 1 ]; then
             exec "$BIN" "$@"
           fi
-          for term in x-terminal-emulator gnome-terminal konsole xfce4-terminal xterm; do
+          for term in x-terminal-emulator ptyxis kgx gnome-terminal konsole xfce4-terminal kitty alacritty wezterm tilix mate-terminal lxterminal xterm; do
             if command -v "$term" >/dev/null 2>&1; then
               case "$term" in
-                gnome-terminal) exec "$term" -- "$BIN" "$@" ;;
-                konsole)        exec "$term" -e "$BIN" "$@" ;;
-                xfce4-terminal)  exec "$term" -e "$BIN $*" ;;
-                *)               exec "$term" -e "$BIN" "$@" ;;
+                gnome-terminal|ptyxis|kgx) exec "$term" -- "$BIN" "$@" ;;
+                xfce4-terminal)            exec "$term" -x "$BIN" "$@" ;;
+                kitty|wezterm)             exec "$term" "$BIN" "$@" ;;
+                *)                         exec "$term" -e "$BIN" "$@" ;;
               esac
             fi
           done
           exit 1
           EOF
-            sed -i "s/APPNAME_PLACEHOLDER/${{ env.APP_NAME }}/" "$APPDIR/AppRun"
+            sed -i "s|APPNAME_PLACEHOLDER|${{ env.APP_NAME }}|" "$APPDIR/AppRun"
           else
             cat > "$APPDIR/AppRun" << 'EOF'
           #!/usr/bin/env bash
           HERE="$(dirname "$(readlink -f "${0}")")"
+          export PATH="$HERE/usr/bin:$PATH"
           exec "$HERE/usr/bin/APPNAME_PLACEHOLDER" "$@"
           EOF
-            sed -i "s/APPNAME_PLACEHOLDER/${{ env.APP_NAME }}/" "$APPDIR/AppRun"
+            sed -i "s|APPNAME_PLACEHOLDER|${{ env.APP_NAME }}|" "$APPDIR/AppRun"
           fi
           chmod +x "$APPDIR/AppRun"
           chmod +x "$APPDIR/usr/bin/${{ env.APP_NAME }}"
@@ -139,7 +174,7 @@ jobs:
         run: |
           wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool-x86_64.AppImage
-          ARCH=x86_64 ./appimagetool-x86_64.AppImage \
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 ./appimagetool-x86_64.AppImage \
             "${{ env.APP_NAME }}.AppDir" \
             "${{ env.APP_NAME }}-x86_64.AppImage"
           chmod +x "${{ env.APP_NAME }}-x86_64.AppImage"
@@ -164,23 +199,22 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -U nuitka ordered-set zstandard pillow
-          if [ "${{ env.NEEDS_FFMPEG }}" = "yes" ]; then
-            pip install -U portable-ffmpeg
-          fi
 
       - name: Convert icon to .ico
-        run: python -c "from PIL import Image; Image.open('${{ env.ICON_PATH }}').save('icon.ico')"
-
-      - name: Prepare ffmpeg+ffprobe to embed
         shell: bash
         run: |
-          mkdir -p bundle_assets
-          if [ "${{ env.NEEDS_FFMPEG }}" = "yes" ]; then
-            python -c 'from portable_ffmpeg import get_ffmpeg; f, p = get_ffmpeg(); open(".ffmpeg_path.tmp","w").write(str(f)); open(".ffprobe_path.tmp","w").write(str(p))'
-            cp "$(cat .ffmpeg_path.tmp)" bundle_assets/ffmpeg.exe
-            cp "$(cat .ffprobe_path.tmp)" bundle_assets/ffprobe.exe
-            rm -f .ffmpeg_path.tmp .ffprobe_path.tmp
+          if [ -n "${{ env.ICON_PATH }}" ] && [ -f "${{ env.ICON_PATH }}" ]; then
+            python -c "from PIL import Image; Image.open('${{ env.ICON_PATH }}').save('icon.ico')"
           fi
+
+      # ---- PROJECT-SPECIFIC: You can upload additional files here to the `bundle_assets/` directory. ----
+      - name: Prepare project-specific assets
+        shell: bash
+        run: |
+          pip install -U portable-ffmpeg
+          mkdir -p bundle_assets
+          python -c 'import shutil, portable_ffmpeg; f, p = portable_ffmpeg.get_ffmpeg(); shutil.copy2(f, "bundle_assets/ffmpeg.exe"); shutil.copy2(p, "bundle_assets/ffprobe.exe")'
+      # ---- END PROJECT-SPECIFIC ----
 
       - name: Compile with Nuitka
         shell: bash
@@ -197,16 +231,39 @@ jobs:
           for pkg in ${{ env.FOLLOW_IMPORT_PACKAGES }}; do
             INCLUDE_FLAGS+=(--include-package="$pkg")
           done
-          CONSOLE_FLAG=""
+          DATA_PKG_FLAGS=()
+          for pkg in ${{ env.INCLUDE_PACKAGE_DATA }}; do
+            DATA_PKG_FLAGS+=(--include-package-data="$pkg")
+          done
+          PLUGIN_FLAGS=()
+          for plugin in ${{ env.NUITKA_PLUGINS }}; do
+            PLUGIN_FLAGS+=(--enable-plugin="$plugin")
+          done
+          NOFOLLOW_ALL="${{ env.EXCLUDE_STDLIB }}"
+          if [ -n "${{ env.EXTRA_EXCLUDES }}" ]; then
+            NOFOLLOW_ALL="${NOFOLLOW_ALL},${{ env.EXTRA_EXCLUDES }}"
+          fi
           if [ "${{ env.APP_KIND }}" = "tui" ]; then
             CONSOLE_FLAG="--windows-console-mode=force"
+          else
+            CONSOLE_FLAG="--windows-console-mode=disable"
+          fi
+          ICON_FLAG=""
+          if [ -f icon.ico ]; then
+            ICON_FLAG="--windows-icon-from-ico=icon.ico"
           fi
           DATA_FLAGS=()
-          if [ -f bundle_assets/ffmpeg.exe ]; then
-            DATA_FLAGS+=(--include-data-files="$(pwd)/bundle_assets/ffmpeg.exe=ffmpeg.exe")
-          fi
-          if [ -f bundle_assets/ffprobe.exe ]; then
-            DATA_FLAGS+=(--include-data-files="$(pwd)/bundle_assets/ffprobe.exe=ffprobe.exe")
+          for entry in ${{ env.EXTRA_DATA_FILES }}; do
+            DATA_FLAGS+=(--include-data-files="$entry")
+          done
+          for entry in ${{ env.EXTRA_DATA_DIRS }}; do
+            DATA_FLAGS+=(--include-data-dir="$entry")
+          done
+          if [ -d bundle_assets ]; then
+            while IFS= read -r -d '' file; do
+              rel="${file#bundle_assets/}"
+              DATA_FLAGS+=(--include-data-files="$file=$rel")
+            done < <(find bundle_assets -type f -print0)
           fi
 
           python -m nuitka "${{ env.ENTRY_POINT }}" \
@@ -214,12 +271,14 @@ jobs:
             --output-dir=dist \
             --output-filename="${{ env.APP_NAME }}.exe" \
             $CONSOLE_FLAG \
-            --windows-icon-from-ico=icon.ico \
+            $ICON_FLAG \
             "${FOLLOW_FLAGS[@]}" \
             "${EXCLUDE_FLAGS[@]}" \
             "${INCLUDE_FLAGS[@]}" \
+            "${DATA_PKG_FLAGS[@]}" \
+            "${PLUGIN_FLAGS[@]}" \
             "${DATA_FLAGS[@]}" \
-            --nofollow-import-to="${{ env.EXCLUDE_STDLIB }}" \
+            --nofollow-import-to="$NOFOLLOW_ALL" \
             --python-flag=no_asserts,no_docstrings \
             --lto=no \
             --disable-cache=ccache \
@@ -250,20 +309,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -U nuitka ordered-set zstandard
-          if [ "${{ env.NEEDS_FFMPEG }}" = "yes" ]; then
-            pip install -U portable-ffmpeg
-          fi
 
-      - name: Prepare ffmpeg+ffprobe to embed
+      # ---- PROJECT-SPECIFIC: You can upload additional files here to the `bundle_assets/` directory. ----
+      - name: Prepare project-specific assets
         run: |
+          pip install -U portable-ffmpeg
           mkdir -p bundle_assets
-          if [ "${{ env.NEEDS_FFMPEG }}" = "yes" ]; then
-            python -c 'from portable_ffmpeg import get_ffmpeg; f, p = get_ffmpeg(); open(".ffmpeg_path.tmp","w").write(str(f)); open(".ffprobe_path.tmp","w").write(str(p))'
-            cp "$(cat .ffmpeg_path.tmp)" bundle_assets/ffmpeg
-            cp "$(cat .ffprobe_path.tmp)" bundle_assets/ffprobe
-            rm -f .ffmpeg_path.tmp .ffprobe_path.tmp
-            chmod +x bundle_assets/ffmpeg bundle_assets/ffprobe
-          fi
+          python -c 'import shutil, portable_ffmpeg; f, p = portable_ffmpeg.get_ffmpeg(); shutil.copy2(f, "bundle_assets/ffmpeg"); shutil.copy2(p, "bundle_assets/ffprobe")'
+          chmod +x bundle_assets/ffmpeg bundle_assets/ffprobe
+      # ---- END PROJECT-SPECIFIC ----
 
       - name: Compile with Nuitka
         run: |
@@ -279,12 +333,30 @@ jobs:
           for pkg in ${{ env.FOLLOW_IMPORT_PACKAGES }}; do
             INCLUDE_FLAGS+=(--include-package="$pkg")
           done
-          DATA_FLAGS=()
-          if [ -f bundle_assets/ffmpeg ]; then
-            DATA_FLAGS+=(--include-data-files="$(pwd)/bundle_assets/ffmpeg=ffmpeg")
+          DATA_PKG_FLAGS=()
+          for pkg in ${{ env.INCLUDE_PACKAGE_DATA }}; do
+            DATA_PKG_FLAGS+=(--include-package-data="$pkg")
+          done
+          PLUGIN_FLAGS=()
+          for plugin in ${{ env.NUITKA_PLUGINS }}; do
+            PLUGIN_FLAGS+=(--enable-plugin="$plugin")
+          done
+          NOFOLLOW_ALL="${{ env.EXCLUDE_STDLIB }}"
+          if [ -n "${{ env.EXTRA_EXCLUDES }}" ]; then
+            NOFOLLOW_ALL="${NOFOLLOW_ALL},${{ env.EXTRA_EXCLUDES }}"
           fi
-          if [ -f bundle_assets/ffprobe ]; then
-            DATA_FLAGS+=(--include-data-files="$(pwd)/bundle_assets/ffprobe=ffprobe")
+          DATA_FLAGS=()
+          for entry in ${{ env.EXTRA_DATA_FILES }}; do
+            DATA_FLAGS+=(--include-data-files="$entry")
+          done
+          for entry in ${{ env.EXTRA_DATA_DIRS }}; do
+            DATA_FLAGS+=(--include-data-dir="$entry")
+          done
+          if [ -d bundle_assets ]; then
+            while IFS= read -r -d '' file; do
+              rel="${file#bundle_assets/}"
+              DATA_FLAGS+=(--include-data-files="$file=$rel")
+            done < <(find bundle_assets -type f -print0)
           fi
 
           python -m nuitka "${{ env.ENTRY_POINT }}" \
@@ -294,8 +366,10 @@ jobs:
             "${FOLLOW_FLAGS[@]}" \
             "${EXCLUDE_FLAGS[@]}" \
             "${INCLUDE_FLAGS[@]}" \
+            "${DATA_PKG_FLAGS[@]}" \
+            "${PLUGIN_FLAGS[@]}" \
             "${DATA_FLAGS[@]}" \
-            --nofollow-import-to="${{ env.EXCLUDE_STDLIB }}" \
+            --nofollow-import-to="$NOFOLLOW_ALL" \
             --python-flag=no_asserts,no_docstrings \
             --lto=no \
             --disable-cache=ccache \
@@ -310,7 +384,8 @@ jobs:
           path: dist/${{ env.APP_NAME }}-${{ matrix.arch }}
 
   release:
-    needs: [build-linux, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [ build-linux, build-windows, build-macos ]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -1,4 +1,4 @@
-# <img src="assets/icon.png" width="76" height="76" valign="middle" /> YouTube-Downloader (YTD)
+# <img src="assets/YTD.png" width="76" height="76" valign="middle" /> YouTube-Downloader (YTD)
 
 [![Release](https://img.shields.io/badge/version-v3.0-blue.svg)](https://github.com/arukurei/YouTube-Downloader/releases)
 [![Python](https://img.shields.io/badge/Python-3.8+-3776AB?style=flat&logo=python&logoColor=white)](https://python.org)
