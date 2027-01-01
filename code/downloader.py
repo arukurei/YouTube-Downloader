@@ -1,8 +1,8 @@
 import os
 import getpass
-import re
 import json
 import time
+import unicodedata
 
 from rich import print
 from rich.markup import escape as escape_markup
@@ -114,12 +114,19 @@ def _parse_error(error_msg: str) -> str:
     return f"{clean_err} | Try another video"
 
 
-def _draw_box(text: str, border_color: str = "white", title: str = "") -> str:
-    clean_text = re.sub(r'\[/?[a-zA-Z0-9_# =.-]+\]', '', text)
-    clean_title = re.sub(r'\[/?[a-zA-Z0-9_# =.-]+\]', '', title) if title else ""
+def _visible_cell_len(markup_text: str) -> int:
+    """Возвращает видимую ширину строки в ячейках терминала с учётом Rich-разметки и иероглифов."""
+    if not markup_text: return 0
+    try:
+        return cell_len(Text.from_markup(markup_text).plain)
+    except Exception:
+        return cell_len(markup_text)
 
-    text_len = cell_len(clean_text)
-    title_len = cell_len(clean_title)
+
+def _draw_box(text: str, border_color: str = "white", title: str = "") -> str:
+    """Рисует рамку вокруг текста с корректным выравниванием под CJK-иероглифы и эмодзи."""
+    text_len = _visible_cell_len(text)
+    title_len = _visible_cell_len(title)
 
     min_width = max(text_len, title_len + 4) if title else text_len
     padded_text = text + " " * max(0, min_width - text_len)
@@ -149,38 +156,52 @@ def _format_info_line(url: str, path: str, max_part_len: int = 25) -> str:
 
 
 def _format_row(prefix: str, text: str, width: int = 40) -> str:
-    text = str(text).replace('\n', ' ').strip()
+    """Обрезает и выравнивает строку до заданной ширины колонок терминала."""
+    cleaned_chars = []
+    for char in str(text):
+        if char in ("\n", "\r", "\t"):
+            cleaned_chars.append(" ")
+        elif ord(char) < 32 or ord(char) == 127:
+            continue
+        else:
+            cleaned_chars.append(char)
+    text = " ".join("".join(cleaned_chars).split())
 
     prefix_width = cell_len(prefix)
-    max_cell_width = width - prefix_width
+    max_cell_width = max(0, width - prefix_width)
 
     if cell_len(text) > max_cell_width:
-        target_width = max_cell_width - 3
+        target_width = max(0, max_cell_width - 3)
         current_text = ""
-        current_width = 0
         for char in text:
-            char_width = cell_len(char)
-            if current_width + char_width > target_width:
-                break
+            if cell_len(current_text + char) > target_width: break
             current_text += char
-            current_width += char_width
-        text = current_text + "..."
+        text = current_text + ("..." if max_cell_width >= 3 else "")
 
     padding = max(0, max_cell_width - cell_len(text))
     return f"{prefix}{text}{' ' * padding}"
 
 
+def _normalize_for_compare(name: str) -> str:
+    """Приводит имя файла к форме NFC (и casefold на Windows) для точного сравнения Unicode."""
+    normalized = unicodedata.normalize("NFC", name)
+    return normalized.casefold() if os.name == "nt" else normalized
+
+
 def _check_file_exists(output_dir: str, raw_title: str, is_audio_only: bool) -> bool:
-    if not os.path.exists(output_dir):
-        return False
+    """Проверяет точное наличие итогового файла в папке, исключая временные и похожие имена."""
+    if not os.path.isdir(output_dir): return False
     clean_title = core.sanitize_filename_basic(raw_title)
     final_ext = ".mp3" if is_audio_only else ".mp4"
+    expected_name = _normalize_for_compare(f"{clean_title}{final_ext}")
 
-    for file in os.listdir(output_dir):
-        if file == f"{clean_title}{final_ext}":
-            return True
-        if file.startswith(f"{clean_title}.") and file.endswith(final_ext):
-            return True
+    try:
+        entries = os.listdir(output_dir)
+    except OSError:
+        return False
+
+    for file in entries:
+        if _normalize_for_compare(file) == expected_name: return os.path.isfile(os.path.join(output_dir, file))
     return False
 
 
@@ -193,15 +214,12 @@ def _validate_url(url: str):
         }, None
 
     entries, err = core.extract_info(url)
-    if err:
-        return None, err
-    if not entries:
-        return None, "Error: No valid videos found"
+    if err: return None, err
+    if not entries: return None, "Error: No valid videos found"
 
     is_playlist = len(entries) > 1
     title = None
-    if is_playlist:
-        title = entries[0].get('playlist_title') or entries[0].get('playlist') or "Unknown Playlist"
+    if is_playlist: title = entries[0].get('playlist_title') or entries[0].get('playlist') or "Unknown Playlist"
 
     return {'entries': entries, 'title': title, 'is_playlist': is_playlist}, None
 
@@ -388,44 +406,54 @@ def handle_download(is_audio_only: bool):
                 if progress:
                     progress.update(task_id, completed=100)
 
-        if is_test_url:
-            mock_res = entry.get("mock_res") or "Error: missing mock_res"
-            if mock_res == "Success":
-                for pct in range(0, 101, 25):
-                    update_progress('downloading', pct)
-                    time.sleep(0.12)
-                update_progress('finished', 100)
-                result = "Success"
-            elif mock_res == "Pass":
-                time.sleep(0.15)
-                result = "Pass"
+        try:
+            if is_test_url:
+                mock_res = entry.get("mock_res") or "Error: missing mock_res"
+                if mock_res == "Success":
+                    for pct in range(0, 101, 25):
+                        update_progress('downloading', pct)
+                        time.sleep(0.12)
+                    update_progress('finished', 100)
+                    result = "Success"
+                elif mock_res == "Pass":
+                    time.sleep(0.15)
+                    result = "Pass"
+                else:
+                    time.sleep(0.15)
+                    result = mock_res
             else:
-                time.sleep(0.15)
-                result = mock_res
-        else:
-            result = core.process_single_item(video_url, path, is_audio_only, progress_callback=update_progress)
+                result = core.process_single_item(video_url, path, is_audio_only, progress_callback=update_progress)
 
-        if result == "Success":
-            s_success += 1
-            if progress:
-                progress.update(task_id, completed=100, description=f"[green]{escaped_title}[/green]")
-                progress.stop()
+            if result == "Success":
+                s_success += 1
+                if progress:
+                    progress.update(task_id, completed=100, description=f"[green]{escaped_title}[/green]")
+                    progress.stop()
+                    progress = None
+                else:
+                    print(f"[green]✔  {escaped_title}[/green]")
+            elif result == "Pass":
+                s_pass += 1
+                if progress:
+                    progress.stop()
+                    progress = None
+                print(f"[yellow]{icon_pass}{escaped_title} [File Exist][/yellow]")
             else:
-                print(f"[green]✔  {escaped_title}[/green]")
-        elif result == "Pass":
-            s_pass += 1
-            if progress:
-                progress.stop()
-            print(f"[yellow]{icon_pass}{escaped_title} [File Exist][/yellow]")
-        else:
-            s_err += 1
-            if progress:
-                progress.stop()
+                s_err += 1
+                if progress:
+                    progress.stop()
+                    progress = None
 
-            short_reason = _parse_error(result)
-            print(f"[red]{icon_error}{escaped_title} [Error][/red]")
-            print(f"   [#6c7086]├─ Link: {escape_markup(display_url)}[/#6c7086]")
-            print(f"   [#6c7086]└─ Info: {escape_markup(short_reason)}[/#6c7086]")
+                short_reason = _parse_error(result)
+                print(f"[red]{icon_error}{escaped_title} [Error][/red]")
+                print(f"   [#6c7086]├─ Link: {escape_markup(display_url)}[/#6c7086]")
+                print(f"   [#6c7086]└─ Info: {escape_markup(short_reason)}[/#6c7086]")
+        finally:
+            if progress:
+                try:
+                    progress.stop()
+                except Exception:
+                    pass
 
     stats_text = f"[green]✔ {s_success}[/green] | [yellow]» {s_pass}[/yellow] | [red]✖ {s_err}[/red]"
     print()
